@@ -66,6 +66,7 @@ class ProcessOptions:
     start_text: str = ""        # = "Output Start Text" đã cài trên thiết bị
     stop_text: str = ""         # = "Output Stop Text" đã cài trên thiết bị
     strip_spaces: bool = True
+    strip_control: bool = True  # bỏ ký tự điều khiển vô hình (STX, ETX, TAB...)
     ignore_texts: list[str] = field(default_factory=lambda: ["NoRead", "heartbeat"])
     dedupe_seconds: float = 0.0  # bỏ qua mã trùng trong N giây (0 = tắt)
 
@@ -83,6 +84,8 @@ class Processor:
         except LookupError:
             text = raw.decode("utf-8", errors="replace")
         text = text.replace("\x00", "")
+        if o.strip_control:
+            text = "".join(ch for ch in text if ch.isprintable() or ch in "\r\n")
         if o.strip_spaces:
             text = text.strip()
         if o.start_text and text.startswith(o.start_text):

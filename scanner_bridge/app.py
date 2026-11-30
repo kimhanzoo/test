@@ -911,7 +911,7 @@ class MainWindow(QMainWindow):
         if text is None:
             self.log(f"[{src}] bỏ qua: {raw!r}", "muted")
             return
-        self.log(f"[{src}] nhận: {text}")
+        self.log(f"[{src}] nhận: {text}    ‹dữ liệu thô: {raw!r}›")
         self.enqueue(text, src)
 
     def _refresh_state(self):
