@@ -1,12 +1,9 @@
 """
-Lõi của Scanner Bridge: nhận dữ liệu từ máy đọc mã (TCP/UDP/Serial)
-và đưa dữ liệu vào một ô nhập liệu trên trang web qua Playwright.
-
-Không phụ thuộc tkinter để có thể kiểm thử độc lập.
+Lõi của Scanner Bridge: nhận dữ liệu từ máy đọc mã (TCP / UDP / RS-232),
+tách từng mã và làm sạch nội dung. Không phụ thuộc giao diện.
 """
 from __future__ import annotations
 
-import queue
 import re
 import socket
 import threading
@@ -15,7 +12,8 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 StatusCb = Callable[[str], None]
-MessageCb = Callable[[str, str], None]  # (text, nguồn)
+DataCb = Callable[[bytes, str], None]          # (dữ liệu, nguồn)
+ConnCb = Callable[[bool, str], None]           # (đã kết nối?, nguồn)
 
 
 # --------------------------------------------------------------------------
@@ -60,7 +58,7 @@ class Framer:
 
 
 # --------------------------------------------------------------------------
-# Xử lý nội dung mã
+# Làm sạch nội dung mã
 # --------------------------------------------------------------------------
 @dataclass
 class ProcessOptions:
@@ -81,7 +79,7 @@ class Processor:
     def process(self, raw: bytes) -> Optional[str]:
         o = self.opts
         try:
-            text = raw.decode(o.encoding, errors="replace")
+            text = raw.decode(o.encoding or "utf-8", errors="replace")
         except LookupError:
             text = raw.decode("utf-8", errors="replace")
         text = text.replace("\x00", "")
@@ -91,9 +89,7 @@ class Processor:
             text = text[len(o.start_text):]
         if o.stop_text and text.endswith(o.stop_text):
             text = text[: -len(o.stop_text)]
-        if o.strip_spaces:
-            text = text.strip()
-        text = text.strip("\r\n")
+        text = text.strip() if o.strip_spaces else text.strip("\r\n")
         if not text:
             return None
         if any(text.lower() == t.strip().lower() for t in o.ignore_texts if t.strip()):
@@ -107,14 +103,16 @@ class Processor:
 
 
 # --------------------------------------------------------------------------
-# Các bộ nhận dữ liệu
+# Các bộ nhận dữ liệu (mỗi bộ là một luồng riêng)
 # --------------------------------------------------------------------------
 class Receiver(threading.Thread):
-    def __init__(self, on_data: Callable[[bytes, str], None], on_status: StatusCb,
-                 delimiter: Optional[bytes], idle_timeout: float = 0.15):
+    def __init__(self, on_data: DataCb, on_status: StatusCb,
+                 delimiter: Optional[bytes], idle_timeout: float = 0.15,
+                 on_conn: Optional[ConnCb] = None):
         super().__init__(daemon=True)
         self.on_data = on_data
         self.on_status = on_status
+        self.on_conn = on_conn or (lambda ok, src: None)
         self.delimiter = delimiter
         self.idle_timeout = idle_timeout
         self._stop = threading.Event()
@@ -147,8 +145,8 @@ class Receiver(threading.Thread):
 
 
 class TcpServerReceiver(Receiver):
-    """PC lắng nghe. Trên thiết bị chọn giao thức 'TCP Client',
-    TCP Dst Addr = IP của PC, TCP Dst Port = cổng này."""
+    """PC lắng nghe. Trên thiết bị bật 'TCP Client Protocol',
+    TCP Dest. Address = IP của PC, TCP Dest. Port = cổng này."""
 
     def __init__(self, host: str, port: int, **kw):
         super().__init__(**kw)
@@ -181,31 +179,36 @@ class TcpServerReceiver(Receiver):
     def _client(self, conn, addr):
         src = f"{addr[0]}:{addr[1]}"
         self.on_status(f"Thiết bị đã kết nối: {src}")
+        self.on_conn(True, src)
         with conn:
             self._pump_socket(conn, src)
+        self.on_conn(False, src)
         if not self.stopped:
             self.on_status(f"Thiết bị ngắt kết nối: {src}")
 
 
 class TcpClientReceiver(Receiver):
-    """PC kết nối tới thiết bị. Trên thiết bị chọn giao thức 'TCP Server'."""
+    """PC kết nối tới thiết bị. Trên thiết bị bật 'TCP Server Protocol'."""
 
     def __init__(self, host: str, port: int, reconnect: float = 3.0, **kw):
         super().__init__(**kw)
         self.host, self.port, self.reconnect = host, port, reconnect
 
     def run(self):
+        src = f"{self.host}:{self.port}"
         while not self.stopped:
             try:
                 sock = socket.create_connection((self.host, self.port), timeout=3)
             except OSError as e:
-                self.on_status(f"Không kết nối được {self.host}:{self.port} ({e}). "
+                self.on_status(f"Không kết nối được {src} ({e}). "
                                f"Thử lại sau {self.reconnect:.0f}s")
                 self._stop.wait(self.reconnect)
                 continue
-            self.on_status(f"Đã kết nối tới thiết bị {self.host}:{self.port}")
+            self.on_status(f"Đã kết nối tới thiết bị {src}")
+            self.on_conn(True, src)
             with sock:
-                self._pump_socket(sock, f"{self.host}:{self.port}")
+                self._pump_socket(sock, src)
+            self.on_conn(False, src)
             if not self.stopped:
                 self.on_status("Mất kết nối, đang kết nối lại...")
                 self._stop.wait(1)
@@ -213,7 +216,7 @@ class TcpClientReceiver(Receiver):
 
 
 class UdpReceiver(Receiver):
-    """PC lắng nghe UDP. Trên thiết bị chọn 'UDP', UDP Dst Ip = IP PC."""
+    """PC lắng nghe UDP. Trên thiết bị bật UDP, UDP Dst Ip = IP của PC."""
 
     def __init__(self, host: str, port: int, **kw):
         super().__init__(**kw)
@@ -229,6 +232,7 @@ class UdpReceiver(Receiver):
             self.on_status(f"Lỗi mở cổng UDP {self.host}:{self.port}: {e}")
             return
         self.on_status(f"Đang nghe UDP {self.host}:{self.port}")
+        seen = set()
         with sock:
             while not self.stopped:
                 try:
@@ -238,6 +242,10 @@ class UdpReceiver(Receiver):
                 except OSError:
                     break
                 src = f"{addr[0]}:{addr[1]}"
+                if addr[0] not in seen:
+                    seen.add(addr[0])
+                    self.on_status(f"Nhận dữ liệu UDP từ {addr[0]}")
+                    self.on_conn(True, src)
                 if self.delimiter:
                     framer = Framer(self.delimiter, 0)
                     frames = framer.feed(data) + ([bytes(framer.buf)] if framer.buf.strip() else [])
@@ -249,7 +257,7 @@ class UdpReceiver(Receiver):
 
 
 class SerialReceiver(Receiver):
-    """Cổng RS-232. Trên thiết bị chọn 'Serial' với cùng baudrate/data bits/parity/stop bits."""
+    """Cổng RS-232. Trên thiết bị bật Serial Protocol với cùng thông số."""
 
     def __init__(self, port: str, baudrate: int, bytesize: int, parity: str,
                  stopbits: float, **kw):
@@ -272,6 +280,7 @@ class SerialReceiver(Receiver):
                 self._stop.wait(3)
                 continue
             self.on_status(f"Đã mở {self.port} @ {self.baudrate}")
+            self.on_conn(True, self.port)
             framer = Framer(self.delimiter, self.idle_timeout)
             try:
                 while not self.stopped:
@@ -284,6 +293,7 @@ class SerialReceiver(Receiver):
                 self.on_status(f"Lỗi cổng {self.port}: {e}")
             finally:
                 ser.close()
+                self.on_conn(False, self.port)
         self.on_status(f"Đã đóng {self.port}")
 
 
@@ -309,23 +319,28 @@ def local_ips() -> list[str]:
         s.close()
     except OSError:
         pass
+    ips.discard("127.0.0.1")
     return sorted(ips)
 
 
 # --------------------------------------------------------------------------
-# Điều khiển trình duyệt
+# JavaScript chạy trong trang web
 # --------------------------------------------------------------------------
+# Chế độ chọn ô: người dùng bấm vào một phần tử, kết quả (CSS selector) được
+# ghi vào window.__sbPicked ('' nếu huỷ) để app đọc lại.
 PICKER_JS = r"""
-() => new Promise((resolve) => {
+(() => {
   if (window.__sbPickerActive) return;
   window.__sbPickerActive = true;
+  window.__sbPicked = undefined;
   const box = document.createElement('div');
   box.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483647;' +
-    'border:3px solid #e11d48;background:rgba(225,29,72,.12);border-radius:3px;transition:all .05s';
+    'border:2px solid #2563eb;background:rgba(37,99,235,.12);border-radius:4px;transition:all .06s';
   const tip = document.createElement('div');
-  tip.textContent = 'Scanner Bridge: bấm vào ô nhập liệu cần điền (Esc để huỷ)';
-  tip.style.cssText = 'position:fixed;top:8px;left:50%;transform:translateX(-50%);z-index:2147483647;' +
-    'background:#111;color:#fff;padding:8px 14px;border-radius:6px;font:14px sans-serif;pointer-events:none';
+  tip.textContent = 'Bấm vào ô nhập liệu cần điền mã  •  Esc để huỷ';
+  tip.style.cssText = 'position:fixed;top:12px;left:50%;transform:translateX(-50%);z-index:2147483647;' +
+    'background:#1e293b;color:#fff;padding:9px 16px;border-radius:999px;font:600 13px Segoe UI,sans-serif;' +
+    'box-shadow:0 6px 20px rgba(0,0,0,.25);pointer-events:none';
   document.documentElement.append(box, tip);
   const esc = (s) => (window.CSS && CSS.escape) ? CSS.escape(s) : s.replace(/[^a-zA-Z0-9_-]/g, '\\$&');
   const uniq = (sel) => { try { return document.querySelectorAll(sel).length === 1; } catch (e) { return false; } };
@@ -363,196 +378,57 @@ PICKER_JS = r"""
     document.removeEventListener('keydown', onKey, true);
     box.remove(); tip.remove();
     window.__sbPickerActive = false;
-    resolve(val);
+    window.__sbPicked = val;
   }
   function block(e) { e.preventDefault(); e.stopPropagation(); }
   function onClick(e) { block(e); done(selectorFor(e.target)); }
-  function onKey(e) { if (e.key === 'Escape') { block(e); done(null); } }
+  function onKey(e) { if (e.key === 'Escape') { block(e); done(''); } }
   document.addEventListener('mousemove', onMove, true);
   document.addEventListener('click', onClick, true);
   document.addEventListener('mousedown', block, true);
   document.addEventListener('keydown', onKey, true);
+})();
+"""
+
+PICKER_CANCEL_JS = r"""
+(() => { if (window.__sbPickerActive) document.dispatchEvent(
+  new KeyboardEvent('keydown', {key: 'Escape', bubbles: true})); })();
+"""
+
+# Điền giá trị (tương thích React/Vue/Angular), đặt focus để phím Enter thật
+# đi vào đúng ô, và nháy viền xanh để dễ nhìn. Trả về 'ok' hoặc 'notfound'.
+FILL_JS = r"""
+((sel, text, clear) => {
+  let el;
+  try { el = document.querySelector(sel); } catch (e) { return 'badselector'; }
+  if (!el) return 'notfound';
+  el.scrollIntoView({block: 'center', inline: 'nearest'});
+  el.focus();
+  const isTA = el instanceof HTMLTextAreaElement;
+  const val = clear ? text : ((el.isContentEditable ? el.textContent : el.value) || '') + text;
+  if (el.isContentEditable) el.textContent = val;
+  else {
+    const proto = isTA ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+    if (setter) setter.call(el, val); else el.value = val;
+  }
+  el.dispatchEvent(new Event('input', {bubbles: true}));
+  el.dispatchEvent(new Event('change', {bubbles: true}));
+  const o = el.style.outline, t = el.style.transition;
+  el.style.transition = 'outline-color .4s'; el.style.outline = '3px solid #22c55e';
+  setTimeout(() => { el.style.outline = o; el.style.transition = t; }, 600);
+  return 'ok';
 })
 """
 
-# Dự phòng khi locator.fill/press không dùng được: đặt value theo kiểu
-# tương thích React/Vue/Angular, phát sự kiện input/change rồi giả lập Enter.
-JS_FILL = r"""
-(el, [text, enter]) => {
-  const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-  const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-  if (el.isContentEditable) el.textContent = text;
-  else if (setter) setter.call(el, text); else el.value = text;
-  el.dispatchEvent(new Event('input', {bubbles: true}));
-  el.dispatchEvent(new Event('change', {bubbles: true}));
-  if (enter) {
-    for (const t of ['keydown', 'keypress', 'keyup'])
-      el.dispatchEvent(new KeyboardEvent(t, {key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true}));
-    if (el.form) { if (el.form.requestSubmit) el.form.requestSubmit(); else el.form.submit(); }
-  }
-}
+# Dự phòng: giả lập Enter bằng JavaScript (+ submit form nếu có)
+JS_ENTER = r"""
+((sel) => {
+  const el = document.querySelector(sel);
+  if (!el) return 'notfound';
+  for (const t of ['keydown', 'keypress', 'keyup'])
+    el.dispatchEvent(new KeyboardEvent(t, {key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true}));
+  if (el.form) { if (el.form.requestSubmit) el.form.requestSubmit(); else el.form.submit(); }
+  return 'ok';
+})
 """
-
-BROWSER_ARGS = [
-    # giữ trang chạy bình thường kể cả khi cửa sổ bị thu nhỏ/che khuất
-    "--disable-background-timer-throttling",
-    "--disable-backgrounding-occluded-windows",
-    "--disable-renderer-backgrounding",
-    "--disable-features=CalculateNativeWinOcclusion",
-]
-
-
-@dataclass
-class WebOptions:
-    url: str = ""
-    selector: str = ""
-    browser: str = "msedge"        # msedge | chrome | chromium
-    profile_dir: str = ""
-    clear_before: bool = True
-    press_enter: bool = True
-    delay_after_ms: int = 300
-    timeout_ms: int = 5000
-    headless: bool = False
-    executable_path: str = ""      # tuỳ chọn: đường dẫn file chrome.exe/msedge.exe
-
-
-class BrowserWorker(threading.Thread):
-    """Mọi lệnh Playwright chạy trong MỘT luồng duy nhất (Playwright sync không thread-safe)."""
-
-    def __init__(self, opts: WebOptions, on_status: StatusCb,
-                 on_picked: Callable[[Optional[str]], None] = lambda s: None,
-                 on_result: Callable[[str, bool, str], None] = lambda t, ok, m: None):
-        super().__init__(daemon=True)
-        self.opts = opts
-        self.on_status = on_status
-        self.on_picked = on_picked
-        self.on_result = on_result
-        self.cmds: "queue.Queue[tuple]" = queue.Queue()
-        self._pw = None
-        self.ctx = None
-        self.page = None
-
-    # ---- API gọi từ luồng khác ----
-    def open(self):
-        self.cmds.put(("open",))
-
-    def pick(self):
-        self.cmds.put(("pick",))
-
-    def inject(self, text: str):
-        self.cmds.put(("inject", text))
-
-    def shutdown(self):
-        self.cmds.put(("quit",))
-
-    # ---- luồng làm việc ----
-    def run(self):
-        try:
-            from playwright.sync_api import sync_playwright
-        except ImportError:
-            self.on_status("Thiếu thư viện playwright: pip install playwright")
-            return
-        self._pw = sync_playwright().start()
-        try:
-            while True:
-                cmd = self.cmds.get()
-                try:
-                    if cmd[0] == "quit":
-                        break
-                    if cmd[0] == "open":
-                        self._ensure_page(navigate=True)
-                    elif cmd[0] == "pick":
-                        self._do_pick()
-                    elif cmd[0] == "inject":
-                        self._do_inject(cmd[1])
-                except Exception as e:  # noqa: BLE001
-                    msg = str(e).splitlines()[0] if str(e) else repr(e)
-                    if cmd[0] == "inject":
-                        self.on_result(cmd[1], False, msg)
-                    else:
-                        self.on_status(f"Lỗi trình duyệt: {msg}")
-        finally:
-            try:
-                if self.ctx:
-                    self.ctx.close()
-            except Exception:  # noqa: BLE001
-                pass
-            self._pw.stop()
-
-    def _launch(self):
-        o = self.opts
-        kwargs = dict(headless=o.headless, args=BROWSER_ARGS, no_viewport=True)
-        if o.executable_path:
-            kwargs["executable_path"] = o.executable_path
-        elif o.browser in ("msedge", "chrome"):
-            kwargs["channel"] = o.browser
-        if o.profile_dir:
-            self.ctx = self._pw.chromium.launch_persistent_context(o.profile_dir, **kwargs)
-        else:
-            browser = self._pw.chromium.launch(**{k: v for k, v in kwargs.items() if k != "no_viewport"})
-            self.ctx = browser.new_context(no_viewport=True)
-        self.ctx.on("close", lambda *_: setattr(self, "ctx", None))
-        self.on_status(f"Đã mở trình duyệt ({o.browser})")
-
-    def _ctx_alive(self) -> bool:
-        if not self.ctx:
-            return False
-        try:
-            _ = self.ctx.pages
-            return True
-        except Exception:  # noqa: BLE001
-            return False
-
-    def _ensure_page(self, navigate=False):
-        if not self._ctx_alive():
-            self.ctx = None
-            self.page = None
-            self._launch()
-        if self.page is None or self.page.is_closed():
-            pages = [p for p in self.ctx.pages if not p.is_closed()]
-            # ưu tiên tab đang mở đúng trang đã cấu hình
-            host = self.opts.url.split("//")[-1].split("/")[0] if self.opts.url else ""
-            match = [p for p in pages if host and host in p.url]
-            self.page = (match or pages or [None])[-1] or self.ctx.new_page()
-            if not match:
-                navigate = True
-        if navigate and self.opts.url:
-            if not self.page.url.startswith(self.opts.url):
-                self.page.goto(self.opts.url, wait_until="domcontentloaded")
-            self.on_status(f"Trang: {self.page.url}")
-        return self.page
-
-    def _do_pick(self):
-        page = self._ensure_page()
-        try:
-            page.bring_to_front()
-        except Exception:  # noqa: BLE001
-            pass
-        self.on_status("Hãy bấm vào ô nhập liệu trên trang web...")
-        sel = page.evaluate(PICKER_JS)
-        self.on_picked(sel)
-
-    def _do_inject(self, text: str):
-        o = self.opts
-        if not o.selector:
-            raise RuntimeError("Chưa chọn ô nhập liệu (CSS selector)")
-        page = self._ensure_page()
-        loc = page.locator(o.selector).first
-        loc.wait_for(state="attached", timeout=o.timeout_ms)
-        method = "fill"
-        try:
-            if o.clear_before:
-                loc.fill(text, timeout=o.timeout_ms)
-            else:
-                loc.press("End", timeout=o.timeout_ms)
-                loc.press_sequentially(text, timeout=o.timeout_ms)
-            if o.press_enter:
-                loc.press("Enter", timeout=o.timeout_ms)
-        except Exception:  # noqa: BLE001
-            method = "js"
-            if not o.clear_before:
-                text = (loc.input_value() if loc.count() else "") + text
-            loc.evaluate(JS_FILL, [text, o.press_enter], timeout=o.timeout_ms)
-        if o.delay_after_ms:
-            page.wait_for_timeout(o.delay_after_ms)
-        self.on_result(text, True, method)

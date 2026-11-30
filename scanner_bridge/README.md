@@ -5,10 +5,10 @@ Bản USB của máy cũng chỉ hiện lên như một card mạng ảo (USB-to
 Kết quả đọc mã chỉ được gửi ra qua: SmartSDK, TCP Client, TCP Server, UDP, Serial RS-232,
 FTP, Profinet, MELSEC/SLMP, EtherNet/IP, ModBus, Fins (mục 8.7).
 
-App này nhận dữ liệu qua **TCP / UDP / RS-232**, rồi dùng Playwright điều khiển trình duyệt
-để điền mã vào đúng ô bạn chọn và nhấn Enter. App gửi lệnh thẳng vào trình duyệt chứ không
-giả lập bàn phím, nên vẫn chạy khi trình duyệt bị thu nhỏ, bị che, hoặc khi bạn đang làm việc
-ở phần mềm khác.
+App này nhận dữ liệu qua **TCP / UDP / RS-232**, rồi điền mã vào đúng ô bạn chọn trên trang web
+và nhấn Enter. Trang web hiển thị **ngay trong cửa sổ app** (trình duyệt Chromium nhúng sẵn, không
+cần Edge/Chrome riêng). App gửi dữ liệu thẳng vào trang chứ không giả lập bàn phím, nên vẫn chạy
+khi app bị thu nhỏ hoặc bạn đang làm việc ở phần mềm khác.
 
 ## Cài đặt (Windows)
 
@@ -16,8 +16,7 @@ giả lập bàn phím, nên vẫn chạy khi trình duyệt bị thu nhỏ, b�
 2. Chạy `install.bat` (hoặc `pip install -r requirements.txt`).
 3. Chạy `run.bat` (hoặc `python app.py`).
 
-App mặc định dùng **Microsoft Edge** có sẵn trên Windows, hoặc chọn **Chrome**.
-Nếu chọn "chromium" thì phải chạy thêm `python -m playwright install chromium`.
+Bước 2 tải thư viện PySide6 (khoảng 200–300 MB), nên lần đầu sẽ mất vài phút.
 
 ## Cài đặt trên máy đọc mã (phần mềm IDMVS)
 
@@ -41,20 +40,36 @@ Nếu chọn "chromium" thì phải chạy thêm `python -m playwright install c
 
 ## Cách dùng
 
-1. Nhập **Link web**, bấm **Mở trình duyệt**, rồi đăng nhập nếu trang cần. Khi tích
-   "Giữ đăng nhập", phiên đăng nhập được lưu trong thư mục `browser_profile`.
-2. Bấm **Chọn ô trên trang**, chuyển sang trình duyệt rồi bấm vào ô nhập liệu (Esc để huỷ).
-   CSS selector của ô sẽ tự điền vào app. Bạn cũng có thể tự gõ selector,
-   ví dụ `#barcode` hoặc `input[name="code"]`.
-3. Bấm **Gửi vào ô** để thử.
-4. Bấm **▶ Bắt đầu**. Từ giờ mỗi lần máy quét, mã sẽ được điền vào ô rồi nhấn Enter.
-   Bạn có thể thu nhỏ trình duyệt và làm việc khác. **Đừng đóng** cửa sổ trình duyệt do app mở.
+Cửa sổ app có 3 phần: **cột cài đặt bên trái**, **trang web bên phải**, **nhật ký bên dưới**.
 
-Cài đặt được lưu trong `config.json`. Tích "Tự chạy khi mở app" để app tự bắt đầu khi mở.
+1. **Bước 1, kết nối:** chọn kiểu kết nối và cổng. Khung màu xanh nhạt ghi sẵn những gì cần
+   đặt trên IDMVS, kèm các IP của PC. Hãy chọn IP **cùng dải** với máy đọc mã. Để "IP lắng nghe" là
+   `0.0.0.0` để nghe trên mọi card mạng.
+2. **Bước 2, chọn ô:**
+   - Gõ link web vào thanh địa chỉ của khung web rồi nhấn Enter. Đăng nhập nếu trang cần.
+     Phiên đăng nhập được lưu trong thư mục `web_data`.
+   - Bấm **🎯 Chọn ô trên trang** rồi bấm vào ô cần điền mã (Esc để huỷ).
+   - Bấm **★ Đặt làm trang nhập liệu** để lần sau app tự mở trang này.
+   - Bấm **Gửi thử** để kiểm tra.
+3. **Bước 3, xử lý dữ liệu** (không bắt buộc): bỏ tiền tố/hậu tố, bỏ qua chuỗi như `NoRead`, bỏ mã trùng.
+4. Bấm **▶ Bắt đầu** ở góc trên bên phải. Thanh trên cùng cho biết:
+   - đang chạy hay đã dừng,
+   - IP của máy đọc mã đang kết nối (chấm xanh), hoặc "Đang chờ thiết bị" (chấm vàng),
+   - số mã đã nhập và số lỗi.
+
+Sau đó bạn có thể thu nhỏ app và làm việc khác. Mã vẫn được điền và nhấn Enter.
+Mỗi lần nhập, ô trên trang sẽ nháy viền xanh. Cài đặt được **lưu tự động** vào `config.json`.
+
+"Sau khi nhập" có 3 lựa chọn:
+- **Phím Enter thật** (mặc định): giống hệt người gõ phím. Web nào cũng nhận.
+- **Enter bằng JavaScript**: dự phòng cho trường hợp hiếm.
+- **Không nhấn Enter.**
 
 ## Lưu ý
 
-- Chỉ dùng cửa sổ trình duyệt do app mở. App không điều khiển được trình duyệt bạn mở bằng tay.
-- Nếu ô nằm trong iframe, chế độ chọn ô không bắt được. Khi đó báo lại để mở rộng app.
-- Nếu `fill` thông thường thất bại, app tự chuyển sang cách điền bằng JavaScript (log ghi "dùng JS").
+- Ô nhập nằm trong iframe thì chế độ chọn ô không bắt được. Khi đó báo lại để mở rộng app.
+- Một số trang như đăng nhập Google có thể chặn trình duyệt nhúng. Các trang web nội bộ hoặc
+  thương mại thông thường không bị ảnh hưởng.
+- Nếu trang đang tải lại sau khi nhấn Enter, app sẽ chờ tối đa 8 giây cho ô nhập xuất hiện lại
+  rồi mới nhập mã tiếp theo.
 - Nhật ký hiện từng mã đã nhập, mã bị bỏ qua (heartbeat, NoRead, trùng) và lỗi kết nối.
